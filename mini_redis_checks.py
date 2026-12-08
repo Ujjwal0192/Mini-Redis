@@ -5,8 +5,8 @@ mini-redis.aof is never touched) and checks the claims on your resume.
 
 Prereqs: JDK 21+, `mvn compile` already run, port 6379 free (stop any running server).
 Usage:
-    python mini_redis_checks.py --connections 1000
-    python mini_redis_checks.py --connections 10000
+    python mini_redis_checks.py --project-dir "C:\\path\\to\\Mini-Redis-main" --connections 1000
+    python mini_redis_checks.py --project-dir "C:\\path\\to\\Mini-Redis-main" --connections 10000
 """
 import argparse, os, shutil, socket, statistics, subprocess, sys, tempfile, threading, time
 
@@ -273,11 +273,82 @@ def check_connections(classes_dir, n):
         shutil.rmtree(wd, ignore_errors=True)
 
 
+def bulk_set(c, pairs, extra=(), batch=500):
+    for i in range(0, len(pairs), batch):
+        chunk = pairs[i:i + batch]
+        c.sock.sendall(b"".join(encode("SET", k, v, *extra) for k, v in chunk))
+        for _ in chunk:
+            read_reply(c.f)
+
+
+MAX_KEYS = 10_000  # Main.java MAX_KEYS
+
+
+def check_expiry_basic(classes_dir):
+    wd = tempfile.mkdtemp(prefix="mr_ttl_")
+    srv = Server(classes_dir, wd)
+    try:
+        srv.start()
+        c = Client()
+        c.cmd("SET", "temp", "v", "EX", 2)
+        before = c.cmd("GET", "temp")
+        time.sleep(3)
+        after = c.cmd("GET", "temp")
+        ttl = c.cmd("TTL", "temp")
+        c.close()
+        record("key disappears after TTL (lazy expiry on read)", before == "v" and after is None and ttl == -2,
+               f"before={before} after={after} TTL={ttl}")
+    finally:
+        srv.kill()
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def check_lru(classes_dir):
+    wd = tempfile.mkdtemp(prefix="mr_lru_")
+    srv = Server(classes_dir, wd)
+    try:
+        srv.start()
+        c = Client(timeout=60)
+        bulk_set(c, [(f"k{i}", "v") for i in range(MAX_KEYS)])
+        c.cmd("GET", "k0")  # touch k0 -> now most recently used
+        bulk_set(c, [("new1", "v"), ("new2", "v")])  # must evict the 2 least recently used: k1, k2
+        gone = c.cmd("EXISTS", "k1") == 0 and c.cmd("EXISTS", "k2") == 0
+        kept = c.cmd("GET", "k0") == "v" and c.cmd("GET", "k3") == "v" and c.cmd("GET", "new2") == "v"
+        c.close()
+        record("LRU evicts least-recently-used, keeps touched key", gone and kept,
+               f"k1,k2 evicted={gone}; k0 (touched), k3, new2 kept={kept}")
+    finally:
+        srv.kill()
+        shutil.rmtree(wd, ignore_errors=True)
+
+
+def check_active_expiry(classes_dir):
+    """Reads would trigger lazy expiry and hide the sweeper, so observe it through capacity:
+    fill the store to MAX_KEYS with the last 10 keys having a 1s TTL, never touch them, wait,
+    then add 10 new keys. Sweeper worked => expired slots were freed => nothing evicted => p0 survives."""
+    wd = tempfile.mkdtemp(prefix="mr_active_")
+    srv = Server(classes_dir, wd)
+    try:
+        srv.start()
+        c = Client(timeout=60)
+        bulk_set(c, [(f"p{i}", "v") for i in range(MAX_KEYS - 10)])
+        bulk_set(c, [(f"t{i}", "v") for i in range(10)], extra=("EX", 1))
+        time.sleep(10)
+        bulk_set(c, [(f"n{i}", "v") for i in range(10)])
+        survived = c.cmd("EXISTS", "p0") == 1
+        c.close()
+        record("active expiry frees unread expired keys (no eviction of p0)", survived,
+               "p0 survived" if survived else "p0 was evicted: expired keys still held slots, sweeper did not remove them")
+    finally:
+        srv.kill()
+        shutil.rmtree(wd, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--project-dir", default=".")
     ap.add_argument("--connections", type=int, default=1000)
-    ap.add_argument("--skip", default="", help="comma list: restart,fsync,conn")
+    ap.add_argument("--skip", default="", help="comma list: restart,fsync,conn,ttl,lru,active")
     args = ap.parse_args()
     classes = os.path.abspath(os.path.join(args.project_dir, "target", "classes"))
     if not os.path.isdir(classes):
@@ -296,6 +367,12 @@ def main():
     finally:
         srv.kill()
         shutil.rmtree(wd, ignore_errors=True)
+    if "ttl" not in skip:
+        check_expiry_basic(classes)
+    if "lru" not in skip:
+        check_lru(classes)
+    if "active" not in skip:
+        check_active_expiry(classes)
     if "restart" not in skip:
         check_restart(classes)
     if "fsync" not in skip:
